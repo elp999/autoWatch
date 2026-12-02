@@ -1,0 +1,15 @@
+[Unit]
+Description=AutoWatch personal vehicle monitor
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/autowatch/backend
+ExecStart=/opt/autowatch/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
