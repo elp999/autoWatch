@@ -20,3 +20,9 @@ gives instant updates to new car listings
 ## Independent provider settings
 Auto.dev defaults to 1000 calls per UTC calendar month, 120 minutes between scans per profile and two pages per scan. MarketCheck defaults to 500 calls, 360 minutes and two pages. Each provider has a separate persistent budget; all profiles and manual scans share that provider's allowance. Dashboard settings override environment defaults and are saved in the current mode's database. Legacy shared counts are conservatively reserved against each applicable provider once; the actual historical split cannot be reconstructed. Usage counts attempted outbound requests, not the provider's billing ledger. A provider stops requesting pages when its allowance is exhausted.
 Optional environment defaults: AUTO_DEV_MONTHLY_LIMIT, AUTO_DEV_INTERVAL, AUTO_DEV_MAX_PAGES, MARKETCHECK_MONTHLY_LIMIT, MARKETCHECK_INTERVAL, MARKETCHECK_MAX_PAGES. Demo continues to use the profile interval. Live and sandbox use provider intervals.
+
+## Search radius and provider quotes
+- MARKETCHECK_MAX_RADIUS=100 and MARKETCHECK_SANDBOX_MAX_RADIUS=1000 are the default caps in miles. Set these to your subscription's permitted radius (1–1000). Restart after editing .env. Auto.dev retains the profile radius.
+- A vehicle is stored once per profile and VIN, with separate provider observations, URLs, prices and observation timestamps. The displayed quote is the most recently observed matching quote; ties prefer the lower price. Historical observations and links are not proof of current availability.
+- Price-drop alerts compare the same provider and dealer only. The first observation from an additional provider establishes its own baseline, not a price change. Legacy price history is preserved and labeled Legacy (unknown); previously overwritten quotes cannot be recovered without new scans.
+- Back up SQLite before upgrading. The prices table gains a source column automatically and existing rows are retained.
