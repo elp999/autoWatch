@@ -11,10 +11,11 @@ from providers import fetch_live, fetch_marketcheck, demo, safe_url
 ROOT=Path(__file__).resolve().parent.parent
 load_dotenv(ROOT/'.env')
 MODE=os.getenv('MODE','demo')
-if MODE not in ('demo','live'): raise RuntimeError('MODE must be demo or live')
+if MODE not in ('demo','sandbox','live'): raise RuntimeError('MODE must be demo, sandbox or live')
 DB=Path(os.getenv('DB_PATH',str(ROOT/f'{MODE}.sqlite3')))
 KEY=os.getenv('AUTO_DEV_API_KEY',''); WEBHOOK=os.getenv('DISCORD_WEBHOOK_URL','')
 MC_KEY=os.getenv('MARKETCHECK_API_KEY','')
+MC_DEMO_KEY=os.getenv('MARKETCHECK_API_DEMO','')
 LIMIT=int(os.getenv('MONTHLY_REQUEST_LIMIT','1000')); MAX_PAGES=max(1,int(os.getenv('MAX_PAGES','2')))
 lock=asyncio.Lock(); log=logging.getLogger('autowatch')
 def now(): return datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -53,7 +54,9 @@ def init():
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,profile INTEGER,vin TEXT,kind TEXT,data TEXT,created TEXT,delivery TEXT DEFAULT 'pending');
         CREATE TABLE IF NOT EXISTS dismissed(profile INTEGER,vin TEXT,PRIMARY KEY(profile,vin));
         CREATE TABLE IF NOT EXISTS usage(month TEXT PRIMARY KEY,calls INTEGER);''')
-        if not c.execute('SELECT 1 FROM profiles').fetchone(): c.execute('INSERT INTO profiles(config) VALUES(?)',(Profile().model_dump_json(),))
+        if not c.execute('SELECT 1 FROM profiles').fetchone():
+            default=Profile(enabled=MODE!='sandbox')
+            c.execute('INSERT INTO profiles(config) VALUES(?)',(default.model_dump_json(),))
 def charge():
     month=now()[:7]
     with db() as c:
@@ -81,7 +84,7 @@ def record(p,items):
 async def deliver():
     with db() as c: events=c.execute("SELECT * FROM events WHERE delivery='pending' ORDER BY id LIMIT 25").fetchall()
     for e in events:
-        status='demo' if MODE=='demo' else 'not configured' if not WEBHOOK else 'sent'
+        status=MODE if MODE!='live' else 'not configured' if not WEBHOOK else 'sent'
         if status=='sent':
             v=json.loads(e['data']); title='New matching vehicle' if e['kind']=='new' else 'Price drop'
             embed={'title':title,'description':f"{v['year']} {v['make']} {v['model']}\n${v['price']:,} • {v['miles']:,} miles\n{v['dealer']}\nVIN: {v['vin']}",'color':3447003}
@@ -98,6 +101,10 @@ async def scan(pid):
         try:
             items=[]; truncated=False; warnings=[]; successful=0
             if MODE=='demo': items=demo(p,p['runs']+1); successful=1
+            elif MODE=='sandbox':
+                if not MC_DEMO_KEY: raise RuntimeError('Set MARKETCHECK_API_DEMO in .env')
+                items,truncated=await fetch_marketcheck(p,MC_DEMO_KEY,MAX_PAGES,charge,sandbox=True)
+                successful=1
             else:
                 for label,key,provider in [('Auto.dev',KEY,fetch_live),('MarketCheck',MC_KEY,fetch_marketcheck)]:
                     if not key: continue
@@ -147,7 +154,7 @@ app=FastAPI(title='AutoWatch',lifespan=lifespan)
 def status():
     with db() as c:
         row=c.execute('SELECT calls FROM usage WHERE month=?',(now()[:7],)).fetchone()
-        return {'mode':MODE,'calls':row[0] if row else 0,'limit':LIMIT,'webhook':bool(WEBHOOK),'api_key':bool(KEY),'providers':{'Auto.dev':bool(KEY),'MarketCheck':bool(MC_KEY)},'busy':lock.locked()}
+        return {'mode':MODE,'calls':row[0] if row else 0,'limit':LIMIT,'webhook':MODE=='live' and bool(WEBHOOK),'api_key':MODE=='live' and bool(KEY),'providers':{'Auto.dev':MODE=='live' and bool(KEY),'MarketCheck':MODE=='live' and bool(MC_KEY),'MarketCheck Sandbox':MODE=='sandbox' and bool(MC_DEMO_KEY)},'busy':lock.locked()}
 @app.get('/api/profiles')
 def get_profiles(): return profiles()
 @app.post('/api/profiles')
