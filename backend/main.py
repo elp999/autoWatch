@@ -7,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 from dotenv import load_dotenv
 import httpx
-from providers import fetch_live, fetch_marketcheck, demo, safe_url
+from providers import fetch_live, fetch_marketcheck, demo, safe_url, marketcheck_radius, provider_error
 ROOT=Path(__file__).resolve().parent.parent
 load_dotenv(ROOT/'.env')
 MODE=os.getenv('MODE','demo')
@@ -118,7 +118,10 @@ def provider_state(name,pid=None):
     settings=provider_settings(name); calls=provider_calls(name); configured=bool(provider_key(name))
     runs=provider_run(pid,name) if pid is not None else {}
     due=next_due(pid,name) if pid is not None else None
-    return {'id':name,'label':PROVIDER_DEFAULTS[name]['label'],**settings,'configured':configured,'calls':calls,'exhausted':calls>=settings['limit'],'last_attempt':runs.get('last_attempt'),'last_success':runs.get('last_success'),'next_scan':due.isoformat() if due else None,'error':runs.get('error',''),'matches':runs.get('matches',0)}
+    profile=next((p for p in profiles() if p['id']==pid),None) if pid is not None else None
+    requested=profile['radius'] if profile else None
+    effective=marketcheck_radius(requested) if requested is not None and name.startswith('marketcheck') else requested
+    return {'requested_radius':requested,'effective_radius':effective,'radius_capped':requested is not None and effective<requested,'id':name,'label':PROVIDER_DEFAULTS[name]['label'],**settings,'configured':configured,'calls':calls,'exhausted':calls>=settings['limit'],'last_attempt':runs.get('last_attempt'),'last_success':runs.get('last_success'),'next_scan':due.isoformat() if due else None,'error':runs.get('error',''),'matches':runs.get('matches',0)}
 
 def save_provider_run(pid,name,attempt,success,error,matches=0):
     with db() as c:
@@ -184,7 +187,7 @@ async def scan(pid,only=None,scheduled=False):
                         items.extend(found); truncated|=cap; successful+=1
                         save_provider_run(pid,name,attempt,True,'Page cap reached' if cap else '',sum(matches(p,v) for v in found))
                     except Exception as exc:
-                        message=str(exc) if isinstance(exc,RuntimeError) else f'HTTP {exc.response.status_code}' if isinstance(exc,httpx.HTTPStatusError) else type(exc).__name__
+                        message=provider_error(exc)
                         warnings.append(state['label']+': '+message)
                         save_provider_run(pid,name,attempt,False,message)
                 if not successful:
