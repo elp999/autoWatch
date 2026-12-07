@@ -1,10 +1,12 @@
-import httpx
+import httpx, os
 from urllib.parse import urlsplit
 
-MARKETCHECK_RADIUS_LIMIT=1000
-
-def marketcheck_radius(radius):
-    return min(radius,MARKETCHECK_RADIUS_LIMIT)
+def marketcheck_radius(radius,*,sandbox=False):
+    name='MARKETCHECK_SANDBOX_MAX_RADIUS' if sandbox else 'MARKETCHECK_MAX_RADIUS'
+    default=1000 if sandbox else 100
+    limit=int(os.getenv(name,str(default)))
+    if not 1<=limit<=1000: raise RuntimeError('MarketCheck radius limit must be between 1 and 1000 miles')
+    return min(radius,limit)
 
 def provider_error(exc):
     # Do not forward response bodies, request URLs or exception strings:
@@ -15,7 +17,7 @@ def provider_error(exc):
         return f'HTTP {code}: '+messages.get(code,'Provider temporarily unavailable' if code>=500 else 'Provider request failed')
     if isinstance(exc,httpx.TimeoutException): return 'Provider request timed out'
     if isinstance(exc,httpx.RequestError): return 'Provider connection failed'
-    if isinstance(exc,RuntimeError) and str(exc) in ('Monthly provider request budget reached','MarketCheck key does not match the selected environment'): return str(exc)
+    if isinstance(exc,RuntimeError) and str(exc) in ('Monthly provider request budget reached','MarketCheck key does not match the selected environment','MarketCheck radius limit must be between 1 and 1000 miles'): return str(exc)
     return 'Provider error: '+type(exc).__name__
 
 
@@ -80,7 +82,7 @@ async def fetch_marketcheck(p,key,max_pages,charge,*,sandbox=False):
     if not key.startswith(expected): raise RuntimeError('MarketCheck key does not match the selected environment')
     host='api.sandbox.marketcheck.com' if sandbox else 'api.marketcheck.com'
     results=[]; size=20; truncated=False
-    query=dict(api_key=key,make=p['make'],model=p['model'],year_range=f"{p['min_year']}-{p['max_year']}",price_range=f"{max(1,p.get('min_price',0))}-{p['max_price']}",miles_range=f"0-{p['max_miles']}",zip=p['zip'],radius=marketcheck_radius(p['radius']),car_type='used',rows=size)
+    query=dict(api_key=key,make=p['make'],model=p['model'],year_range=f"{p['min_year']}-{p['max_year']}",price_range=f"{max(1,p.get('min_price',0))}-{p['max_price']}",miles_range=f"0-{p['max_miles']}",zip=p['zip'],radius=marketcheck_radius(p['radius'],sandbox=sandbox),car_type='used',rows=size)
     for field in ('trim','transmission'):
         if p.get(field): query[field]=p[field]
     async with httpx.AsyncClient(timeout=25) as client:
