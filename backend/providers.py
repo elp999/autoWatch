@@ -1,5 +1,25 @@
-import httpx
+import httpx, os
 from urllib.parse import urlsplit
+
+def marketcheck_radius(radius,*,sandbox=False):
+    name='MARKETCHECK_SANDBOX_MAX_RADIUS' if sandbox else 'MARKETCHECK_MAX_RADIUS'
+    default=1000 if sandbox else 100
+    limit=int(os.getenv(name,str(default)))
+    if not 1<=limit<=1000: raise RuntimeError('MarketCheck radius limit must be between 1 and 1000 miles')
+    return min(radius,limit)
+
+def provider_error(exc):
+    # Do not forward response bodies, request URLs or exception strings:
+    # API credentials may be present in any of them.
+    if isinstance(exc,httpx.HTTPStatusError):
+        code=exc.response.status_code
+        messages={400:'Invalid search parameters',401:'Authentication failed; check the API key',403:'Access denied; check endpoint permissions and subscription',422:'Search parameters rejected; check radius, filters and pagination limits',429:'Provider rate limit or quota reached'}
+        return f'HTTP {code}: '+messages.get(code,'Provider temporarily unavailable' if code>=500 else 'Provider request failed')
+    if isinstance(exc,httpx.TimeoutException): return 'Provider request timed out'
+    if isinstance(exc,httpx.RequestError): return 'Provider connection failed'
+    if isinstance(exc,RuntimeError) and str(exc) in ('Monthly provider request budget reached','MarketCheck key does not match the selected environment','MarketCheck radius limit must be between 1 and 1000 miles'): return str(exc)
+    return 'Provider error: '+type(exc).__name__
+
 
 def safe_url(value):
     if not isinstance(value,str): return ''
@@ -57,19 +77,27 @@ def normalize_marketcheck(row):
     url=safe_url(row.get('vdp_url')); label='MarketCheck'
     return dict(vin=vin,make=b.get('make',''),model=b.get('model',''),trim=b.get('trim',''),year=year,price=price,miles=miles,dealer=d.get('name',''),location=', '.join(str(x) for x in (d.get('city'),d.get('state')) if x),url=url,links={label:url} if url else {},source=label,transmission=b.get('transmission',''))
 
-async def fetch_marketcheck(p,key,max_pages,charge):
+async def fetch_marketcheck(p,key,max_pages,charge,*,sandbox=False):
+    expected='mc_test_' if sandbox else 'mc_live_'
+    if not key.startswith(expected): raise RuntimeError('MarketCheck key does not match the selected environment')
+    host='api.sandbox.marketcheck.com' if sandbox else 'api.marketcheck.com'
     results=[]; size=20; truncated=False
-    query=dict(api_key=key,make=p['make'],model=p['model'],year_range=f"{p['min_year']}-{p['max_year']}",price_range=f"{max(1,p.get('min_price',0))}-{p['max_price']}",miles_range=f"0-{p['max_miles']}",zip=p['zip'],radius=p['radius'],car_type='used',rows=size)
+    query=dict(api_key=key,make=p['make'],model=p['model'],year_range=f"{p['min_year']}-{p['max_year']}",price_range=f"{max(1,p.get('min_price',0))}-{p['max_price']}",miles_range=f"0-{p['max_miles']}",zip=p['zip'],radius=marketcheck_radius(p['radius'],sandbox=sandbox),car_type='used',rows=size)
     for field in ('trim','transmission'):
         if p.get(field): query[field]=p[field]
     async with httpx.AsyncClient(timeout=25) as client:
         for page in range(max_pages):
             charge()
-            response=await client.get('https://api.marketcheck.com/v2/search/car/active',params={**query,'start':page*size})
+            response=await client.get(f'https://{host}/v2/search/car/active',params={**query,'start':page*size})
             response.raise_for_status()
             body=response.json(); rows=body['listings']
             if not isinstance(rows,list): raise ValueError('Unexpected MarketCheck response')
-            results.extend(v for row in rows if (v:=normalize_marketcheck(row)))
+            for row in rows:
+                v=normalize_marketcheck(row)
+                if v:
+                    if sandbox:
+                        v.update(source='MarketCheck Sandbox',url='',links={})
+                    results.append(v)
             more=(body.get('num_found') or 0)>(page+1)*size
             if not more: break
             truncated=page==max_pages-1
