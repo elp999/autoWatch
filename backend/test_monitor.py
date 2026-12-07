@@ -68,3 +68,63 @@ class MonitorTests(unittest.TestCase):
             asyncio.run(main.set_provider('auto_dev',main.ProviderSettings(enabled=False,limit=1000,interval=120,pages=2)))
             self.assertFalse(main.provider_settings('auto_dev')['enabled'])
             self.assertEqual(main.provider_settings('auto_dev')['interval'],120)
+
+    def test_marketcheck_radius_cap(self):
+        from providers import marketcheck_radius
+        self.assertEqual(marketcheck_radius(150),150)
+        self.assertEqual(marketcheck_radius(1000),1000)
+        self.assertEqual(marketcheck_radius(3000),1000)
+        p=main.profiles()[0];p['radius']=3000
+        self.assertEqual(params(p)['distance'],3000)
+        import json
+        with main.db() as c:
+            c.execute('UPDATE profiles SET config=? WHERE id=?',(json.dumps(p),p['id']))
+        state=main.provider_state('marketcheck_sandbox',p['id'])
+        self.assertEqual(state['effective_radius'],1000)
+        self.assertTrue(state['radius_capped'])
+        self.assertEqual(main.provider_state('auto_dev',p['id'])['effective_radius'],3000)
+    def test_provider_error_sanitized(self):
+        import httpx
+        from providers import provider_error
+        request=httpx.Request('GET','https://example.invalid')
+        response=httpx.Response(422,request=request,text='private response content')
+        error=provider_error(httpx.HTTPStatusError('private request content',request=request,response=response))
+        self.assertIn('HTTP 422',error)
+        self.assertNotIn('private',error)
+        self.assertNotIn('example.invalid',error)
+    def test_sandbox_provider_isolation(self):
+        import asyncio
+        from unittest.mock import patch, AsyncMock
+        p=main.profiles()[0]
+        with patch.multiple(main,MODE='sandbox',MC_DEMO_KEY='fixture-sandbox',MC_KEY='fixture-live',KEY='fixture-auto'), patch.object(main,'fetch_marketcheck',new_callable=AsyncMock) as mc, patch.object(main,'fetch_live',new_callable=AsyncMock) as auto:
+            mc.return_value=(demo(p,1),False)
+            result=asyncio.run(main.scan(p['id']))
+            self.assertEqual(result['matches'],1)
+            self.assertEqual(mc.call_args.args[1],'fixture-sandbox')
+            self.assertTrue(mc.call_args.kwargs['sandbox'])
+            auto.assert_not_called()
+    def test_sandbox_notification_isolation(self):
+        import asyncio
+        from unittest.mock import patch
+        p=main.profiles()[0];p['alert_existing']=True
+        main.record(p,demo(p,1))
+        with patch.multiple(main,MODE='sandbox',WEBHOOK='https://example.invalid'), patch.object(main.httpx,'AsyncClient') as client:
+            asyncio.run(main.deliver())
+            client.assert_not_called()
+            self.assertEqual(main.events()[0]['delivery'],'sandbox')
+    def test_marketcheck_request_radius(self):
+        import asyncio
+        from unittest.mock import patch, MagicMock, AsyncMock
+        from providers import fetch_marketcheck
+        p=main.profiles()[0];p['radius']=3000
+        client=MagicMock();client.get=AsyncMock()
+        response=MagicMock();response.json.return_value={'listings':[],'num_found':0}
+        client.get.return_value=response
+        with patch('providers.httpx.AsyncClient') as factory:
+            factory.return_value.__aenter__.return_value=client
+            asyncio.run(fetch_marketcheck(p,'mc_test_fixture',1,lambda:None,sandbox=True))
+            self.assertEqual(client.get.call_args.kwargs['params']['radius'],1000)
+            self.assertEqual(client.get.call_args.args[0],'https://api.sandbox.marketcheck.com/v2/search/car/active')
+            with self.assertRaises(RuntimeError):
+                asyncio.run(fetch_marketcheck(p,'mc_live_fixture',1,lambda:None,sandbox=True))
+            self.assertEqual(client.get.await_count,1)
