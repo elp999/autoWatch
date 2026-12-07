@@ -9,3 +9,10 @@ gives instant updates to new car listings
 - Cars.com, Facebook Marketplace, Carvana, CarGurus, AutoTrader, CarMax and AutoTempest are manual outbound links, not automated sources.
 - Existing SQLite databases are migrated on startup. Back up before deploying.
 - Test locally in demo mode: cd backend && ../.venv/bin/python -m unittest -v. Build frontend with npm run build in frontend.
+
+## Operating modes
+- MODE=demo: offline generated fixtures, demo.sqlite3, no Discord.
+- MODE=sandbox: MarketCheck sample API using MARKETCHECK_API_DEMO, sandbox.sqlite3, no Auto.dev or Discord. New profiles are paused by default; use Scan now. The small sandbox dataset may not match narrow Golf R filters.
+- MODE=live: production API keys AUTO_DEV_API_KEY and optional MARKETCHECK_API_KEY, live.sqlite3, Discord if configured.
+- Restart after switching mode. Leave DB_PATH unset for automatic database separation; if overriding it, use different files for each mode.
+- Sandbox documentation: https://docs.marketcheck.com/docs/get-started/api/sandbox
