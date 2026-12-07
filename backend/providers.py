@@ -1,6 +1,24 @@
 import httpx
 from urllib.parse import urlsplit
 
+MARKETCHECK_RADIUS_LIMIT=1000
+
+def marketcheck_radius(radius):
+    return min(radius,MARKETCHECK_RADIUS_LIMIT)
+
+def provider_error(exc):
+    # Do not forward response bodies, request URLs or exception strings:
+    # API credentials may be present in any of them.
+    if isinstance(exc,httpx.HTTPStatusError):
+        code=exc.response.status_code
+        messages={400:'Invalid search parameters',401:'Authentication failed; check the API key',403:'Access denied; check endpoint permissions and subscription',422:'Search parameters rejected; check radius, filters and pagination limits',429:'Provider rate limit or quota reached'}
+        return f'HTTP {code}: '+messages.get(code,'Provider temporarily unavailable' if code>=500 else 'Provider request failed')
+    if isinstance(exc,httpx.TimeoutException): return 'Provider request timed out'
+    if isinstance(exc,httpx.RequestError): return 'Provider connection failed'
+    if isinstance(exc,RuntimeError) and str(exc) in ('Monthly provider request budget reached','MarketCheck key does not match the selected environment'): return str(exc)
+    return 'Provider error: '+type(exc).__name__
+
+
 def safe_url(value):
     if not isinstance(value,str): return ''
     value=value.strip()
@@ -62,7 +80,7 @@ async def fetch_marketcheck(p,key,max_pages,charge,*,sandbox=False):
     if not key.startswith(expected): raise RuntimeError('MarketCheck key does not match the selected environment')
     host='api.sandbox.marketcheck.com' if sandbox else 'api.marketcheck.com'
     results=[]; size=20; truncated=False
-    query=dict(api_key=key,make=p['make'],model=p['model'],year_range=f"{p['min_year']}-{p['max_year']}",price_range=f"{max(1,p.get('min_price',0))}-{p['max_price']}",miles_range=f"0-{p['max_miles']}",zip=p['zip'],radius=p['radius'],car_type='used',rows=size)
+    query=dict(api_key=key,make=p['make'],model=p['model'],year_range=f"{p['min_year']}-{p['max_year']}",price_range=f"{max(1,p.get('min_price',0))}-{p['max_price']}",miles_range=f"0-{p['max_miles']}",zip=p['zip'],radius=marketcheck_radius(p['radius']),car_type='used',rows=size)
     for field in ('trim','transmission'):
         if p.get(field): query[field]=p[field]
     async with httpx.AsyncClient(timeout=25) as client:
