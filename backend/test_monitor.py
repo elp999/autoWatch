@@ -71,9 +71,10 @@ class MonitorTests(unittest.TestCase):
 
     def test_marketcheck_radius_cap(self):
         from providers import marketcheck_radius
-        self.assertEqual(marketcheck_radius(150),150)
-        self.assertEqual(marketcheck_radius(1000),1000)
-        self.assertEqual(marketcheck_radius(3000),1000)
+        self.assertEqual(marketcheck_radius(150),100)
+        self.assertEqual(marketcheck_radius(1000,sandbox=True),1000)
+        self.assertEqual(marketcheck_radius(3000,sandbox=True),1000)
+        self.assertEqual(marketcheck_radius(3000),100)
         p=main.profiles()[0];p['radius']=3000
         self.assertEqual(params(p)['distance'],3000)
         import json
@@ -83,6 +84,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(state['effective_radius'],1000)
         self.assertTrue(state['radius_capped'])
         self.assertEqual(main.provider_state('auto_dev',p['id'])['effective_radius'],3000)
+        self.assertEqual(main.provider_state('marketcheck',p['id'])['effective_radius'],100)
     def test_provider_error_sanitized(self):
         import httpx
         from providers import provider_error
@@ -128,3 +130,50 @@ class MonitorTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 asyncio.run(fetch_marketcheck(p,'mc_live_fixture',1,lambda:None,sandbox=True))
             self.assertEqual(client.get.await_count,1)
+
+    def test_provider_quotes_across_scans(self):
+        p=main.profiles()[0];p['runs']=1
+        a={**demo(p,1)[0],'source':'Auto.dev','price':47399,'url':'https://a.example/car','links':{'Auto.dev':'https://a.example/car'}}
+        b={**a,'source':'MarketCheck','price':47574,'url':'https://b.example/car','links':{'MarketCheck':'https://b.example/car'}}
+        self.assertEqual(main.record(p,[a]),1)
+        self.assertEqual(main.record(p,[b]),0)
+        self.assertEqual(main.record(p,[a]),0)
+        rows=main.listings(p['id'])
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]['sources'],['Auto.dev','MarketCheck'])
+        self.assertEqual(rows[0]['links'],{'Auto.dev':a['url'],'MarketCheck':b['url']})
+        self.assertEqual(rows[0]['observations']['Auto.dev']['price'],47399)
+        self.assertEqual(rows[0]['observations']['MarketCheck']['price'],47574)
+        self.assertEqual(len(rows[0]['history']),2)
+        self.assertEqual(main.record(p,[{**b,'price':47000}]),1)
+        event=main.events()[0]
+        self.assertEqual(event['kind'],'price_drop')
+        self.assertEqual(event['data']['source'],'MarketCheck')
+        self.assertEqual(event['data']['previous_price'],47574)
+        self.assertEqual(main.record(p,[{**b,'price':46000,'dealer':'Other dealer'}]),0)
+    def test_same_scan_multiple_providers(self):
+        p=main.profiles()[0];p['alert_existing']=True
+        a={**demo(p,1)[0],'source':'Auto.dev','price':45000}
+        b={**a,'source':'MarketCheck','price':46000}
+        self.assertEqual(main.record(p,[a,b]),1)
+        self.assertEqual(len(main.listings(p['id'])),1)
+        self.assertEqual(len(main.listings(p['id'])[0]['history']),2)
+    def test_legacy_source_history_migration(self):
+        import json
+        p=main.profiles()[0];v={**demo(p,1)[0],'source':'Auto.dev'}
+        with main.db() as c:
+            c.execute('DROP TABLE prices')
+            c.execute('CREATE TABLE prices(profile INTEGER,vin TEXT,price INTEGER,seen TEXT)')
+            c.execute('INSERT INTO prices VALUES(?,?,?,?)',(p['id'],v['vin'],v['price'],main.now()))
+            c.execute('INSERT INTO listings VALUES(?,?,?,?,?)',(p['id'],v['vin'],json.dumps(v),main.now(),main.now()))
+        main.init();main.init()
+        self.assertEqual(main.listings(p['id'])[0]['history'][0]['source'],'Legacy (unknown)')
+        p['runs']=1
+        self.assertEqual(main.record(p,[{**v,'source':'MarketCheck','price':v['price']-100}]),0)
+        self.assertEqual(len(main.listings(p['id'])[0]['observations']),2)
+    def test_radius_environment_override(self):
+        from unittest.mock import patch
+        from providers import marketcheck_radius
+        with patch.dict('os.environ',{'MARKETCHECK_MAX_RADIUS':'250','MARKETCHECK_SANDBOX_MAX_RADIUS':'800'}):
+            self.assertEqual(marketcheck_radius(500),250)
+            self.assertEqual(marketcheck_radius(1000,sandbox=True),800)
