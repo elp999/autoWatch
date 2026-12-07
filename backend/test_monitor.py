@@ -20,3 +20,29 @@ class MonitorTests(unittest.TestCase):
         p=main.profiles()[0];self.assertEqual(params(p)['zip'],'07047');self.assertEqual(params(p)['retailListing.miles'],'0-5000')
         v=normalize({'vehicle':{'vin':'12345678901234567','year':2025,'make':'Volkswagen','model':'Golf R'},'retailListing':{'price':45000,'miles':2000}})
         self.assertTrue(main.matches(p,v));v['miles']=6000;self.assertFalse(main.matches(p,v))
+
+    def test_minimum_and_legacy(self):
+        import json
+        p=main.profiles()[0]; p['min_price']=49000
+        self.assertFalse(main.matches(p,demo({**p,'min_price':0},1)[0]))
+        self.assertEqual(params(p)['retailListing.price'],'49000-50000')
+        with main.db() as c:
+            config=main.Profile().model_dump();config.pop('min_price')
+            c.execute('UPDATE profiles SET config=?',(json.dumps(config),))
+        self.assertEqual(main.profiles()[0]['min_price'],0)
+    def test_remove_persistent(self):
+        import asyncio
+        p=main.profiles()[0]; v=demo(p,1)[0]; main.record(p,[v])
+        asyncio.run(main.remove_listing(p['id'],v['vin']))
+        main.record(p,[v]); self.assertEqual(main.listings(p['id']),[])
+        asyncio.run(main.reset_dismissed(p['id']))
+        main.record(p,[v]); self.assertEqual(len(main.listings(p['id'])),1)
+    def test_links_marketcheck_stale(self):
+        from providers import safe_url,normalize_marketcheck
+        self.assertEqual(safe_url('javascript:alert(1)'),'')
+        self.assertEqual(safe_url('//dealer.example/car'),'https://dealer.example/car')
+        p=main.profiles()[0]
+        v=normalize_marketcheck({'vin':'12345678901234567','build':{'year':2025,'make':'Volkswagen','model':'Golf R'},'price':45000,'miles':2000,'vdp_url':'https://dealer.example/car'})
+        self.assertTrue(main.matches(p,v)); main.record(p,[v])
+        with main.db() as c:c.execute("UPDATE listings SET last_seen='2020-01-01T00:00:00+00:00'")
+        self.assertTrue(main.listings(p['id'])[0]['stale'])

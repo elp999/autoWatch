@@ -1,4 +1,15 @@
 import httpx
+from urllib.parse import urlsplit
+
+def safe_url(value):
+    if not isinstance(value,str): return ''
+    value=value.strip()
+    if value.startswith('//'): value='https:'+value
+    try:
+        parts=urlsplit(value)
+        if parts.scheme not in ('http','https') or not parts.hostname or parts.username or parts.password or any(c.isspace() for c in value) or '\\' in value: return ''
+    except ValueError: return ''
+    return value
 
 
 def normalize(row):
@@ -10,13 +21,12 @@ def normalize(row):
     try:
         price, miles, year = int(r['price']), int(r['miles']), int(v['year'])
     except (KeyError, TypeError, ValueError): return None
-    url = r.get('vdp') or r.get('vdpUrl') or r.get('url') or ''
-    if not isinstance(url, str) or not url.startswith(('https://','http://')): url = ''
-    return dict(vin=vin, make=v.get('make',''), model=v.get('model',''), trim=v.get('trim',''), year=year, price=price, miles=miles, dealer=d.get('name') or r.get('dealerName') or '', url=url, source='Auto.dev', transmission=v.get('transmission',''), location=', '.join(str(x) for x in [d.get('city') or r.get('city'),d.get('state') or r.get('state')] if x))
+    url = next((u for key in ('vdp','vdpUrl','vdp_url','url','listingUrl','listing_url') for obj in (r,row) if (u:=safe_url(obj.get(key)))), '')
+    return dict(vin=vin, make=v.get('make',''), model=v.get('model',''), trim=v.get('trim',''), year=year, price=price, miles=miles, dealer=d.get('name') or r.get('dealerName') or '', url=url, links={'Auto.dev':url} if url else {}, source='Auto.dev', transmission=v.get('transmission',''), location=', '.join(str(x) for x in [d.get('city') or r.get('city'),d.get('state') or r.get('state')] if x))
 
 
 def params(p):
-    return {'vehicle.make':p['make'],'vehicle.model':p['model'],'vehicle.year':f"{p['min_year']}-{p['max_year']}",'retailListing.price':f"1-{p['max_price']}",'retailListing.miles':f"0-{p['max_miles']}",'retailListing.used':'true','zip':p['zip'],'distance':p['radius'],'sort':'createdAt.desc','limit':20,'includes':'total', **({'vehicle.trim':p['trim']} if p['trim'] else {}), **({'vehicle.transmission':p['transmission']} if p['transmission'] else {})}
+    return {'vehicle.make':p['make'],'vehicle.model':p['model'],'vehicle.year':f"{p['min_year']}-{p['max_year']}",'retailListing.price':f"{max(1,p.get('min_price',0))}-{p['max_price']}",'retailListing.miles':f"0-{p['max_miles']}",'retailListing.used':'true','zip':p['zip'],'distance':p['radius'],'sort':'createdAt.desc','limit':20,'includes':'total', **({'vehicle.trim':p['trim']} if p['trim'] else {}), **({'vehicle.transmission':p['transmission']} if p['transmission'] else {})}
 
 
 async def fetch_live(p, key, max_pages, charge):
@@ -36,4 +46,31 @@ async def fetch_live(p, key, max_pages, charge):
 
 def demo(p, run):
     # Synthetic fixtures only; never mixed with real inventory.
-    return [dict(vin=f'DEMO{i:013d}',make=p['make'],model=p['model'],trim=p['trim'],year=p['min_year'],price=max(1,p['max_price']-2000-i*500-(500 if run>1 else 0)),miles=max(0,p['max_miles']-i*500),dealer='Demo dealership',location='Synthetic example',url='',source='Demo',transmission=p['transmission']) for i in range(1,min(run+1,4))]
+    return [dict(vin=f'DEMO{i:013d}',make=p['make'],model=p['model'],trim=p['trim'],year=p['min_year'],price=max(1,p.get('min_price',0),p['max_price']-2000-i*500-(500 if run>1 else 0)),miles=max(0,p['max_miles']-i*500),dealer='Demo dealership',location='Synthetic example',url='',source='Demo',transmission=p['transmission']) for i in range(1,min(run+1,4))]
+
+
+def normalize_marketcheck(row):
+    b=row.get('build') or {}; d=row.get('dealer') or {}; vin=str(row.get('vin') or '').upper()
+    if len(vin)!=17: return None
+    try: price,miles,year=int(row['price']),int(row['miles']),int(b['year'])
+    except (KeyError,TypeError,ValueError): return None
+    url=safe_url(row.get('vdp_url')); label='MarketCheck'
+    return dict(vin=vin,make=b.get('make',''),model=b.get('model',''),trim=b.get('trim',''),year=year,price=price,miles=miles,dealer=d.get('name',''),location=', '.join(str(x) for x in (d.get('city'),d.get('state')) if x),url=url,links={label:url} if url else {},source=label,transmission=b.get('transmission',''))
+
+async def fetch_marketcheck(p,key,max_pages,charge):
+    results=[]; size=20; truncated=False
+    query=dict(api_key=key,make=p['make'],model=p['model'],year_range=f"{p['min_year']}-{p['max_year']}",price_range=f"{max(1,p.get('min_price',0))}-{p['max_price']}",miles_range=f"0-{p['max_miles']}",zip=p['zip'],radius=p['radius'],car_type='used',rows=size)
+    for field in ('trim','transmission'):
+        if p.get(field): query[field]=p[field]
+    async with httpx.AsyncClient(timeout=25) as client:
+        for page in range(max_pages):
+            charge()
+            response=await client.get('https://api.marketcheck.com/v2/search/car/active',params={**query,'start':page*size})
+            response.raise_for_status()
+            body=response.json(); rows=body['listings']
+            if not isinstance(rows,list): raise ValueError('Unexpected MarketCheck response')
+            results.extend(v for row in rows if (v:=normalize_marketcheck(row)))
+            more=(body.get('num_found') or 0)>(page+1)*size
+            if not more: break
+            truncated=page==max_pages-1
+    return results,truncated
