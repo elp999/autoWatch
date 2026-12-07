@@ -1,6 +1,6 @@
 import asyncio, os, sqlite3, json, logging
 from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
@@ -17,6 +17,20 @@ KEY=os.getenv('AUTO_DEV_API_KEY',''); WEBHOOK=os.getenv('DISCORD_WEBHOOK_URL',''
 MC_KEY=os.getenv('MARKETCHECK_API_KEY','')
 MC_DEMO_KEY=os.getenv('MARKETCHECK_API_DEMO','')
 LIMIT=int(os.getenv('MONTHLY_REQUEST_LIMIT','1000')); MAX_PAGES=max(1,int(os.getenv('MAX_PAGES','2')))
+PROVIDER_DEFAULTS={
+    'auto_dev':{'label':'Auto.dev','limit':int(os.getenv('AUTO_DEV_MONTHLY_LIMIT','1000')),'interval':int(os.getenv('AUTO_DEV_INTERVAL','120')),'pages':int(os.getenv('AUTO_DEV_MAX_PAGES','2'))},
+    'marketcheck':{'label':'MarketCheck','limit':int(os.getenv('MARKETCHECK_MONTHLY_LIMIT','500')),'interval':int(os.getenv('MARKETCHECK_INTERVAL','360')),'pages':int(os.getenv('MARKETCHECK_MAX_PAGES','2'))},
+    'marketcheck_sandbox':{'label':'MarketCheck Sandbox','limit':500,'interval':360,'pages':2}
+}
+class ProviderSettings(BaseModel):
+    enabled:bool=True
+    limit:int=Field(ge=1,le=1000000)
+    interval:int=Field(ge=1,le=1440)
+    pages:int=Field(ge=1,le=20)
+def mode_providers():
+    return ['auto_dev','marketcheck'] if MODE=='live' else ['marketcheck_sandbox'] if MODE=='sandbox' else []
+def provider_key(name):
+    return {'auto_dev':KEY,'marketcheck':MC_KEY,'marketcheck_sandbox':MC_DEMO_KEY}.get(name,'')
 lock=asyncio.Lock(); log=logging.getLogger('autowatch')
 def now(): return datetime.now(timezone.utc).isoformat(timespec='seconds')
 class Profile(BaseModel):
@@ -53,7 +67,16 @@ def init():
         CREATE TABLE IF NOT EXISTS prices(profile INTEGER,vin TEXT,price INTEGER,seen TEXT);
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,profile INTEGER,vin TEXT,kind TEXT,data TEXT,created TEXT,delivery TEXT DEFAULT 'pending');
         CREATE TABLE IF NOT EXISTS dismissed(profile INTEGER,vin TEXT,PRIMARY KEY(profile,vin));
-        CREATE TABLE IF NOT EXISTS usage(month TEXT PRIMARY KEY,calls INTEGER);''')
+        CREATE TABLE IF NOT EXISTS usage(month TEXT PRIMARY KEY,calls INTEGER);
+        CREATE TABLE IF NOT EXISTS provider_settings(provider TEXT PRIMARY KEY,config TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS provider_usage(provider TEXT,month TEXT,calls INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(provider,month));
+        CREATE TABLE IF NOT EXISTS provider_runs(profile INTEGER,provider TEXT,last_attempt TEXT,last_success TEXT,error TEXT DEFAULT '',matches INTEGER DEFAULT 0,PRIMARY KEY(profile,provider));
+        CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY);''')
+        # Legacy shared counts cannot be attributed; reserve against each provider once.
+        if c.execute("INSERT OR IGNORE INTO migrations VALUES('provider_usage_v1')").rowcount:
+            for name in mode_providers():
+                c.execute('INSERT OR IGNORE INTO provider_usage SELECT ?,month,calls FROM usage',(name,))
+
         if not c.execute('SELECT 1 FROM profiles').fetchone():
             default=Profile(enabled=MODE!='sandbox')
             c.execute('INSERT INTO profiles(config) VALUES(?)',(default.model_dump_json(),))
@@ -62,6 +85,46 @@ def charge():
     with db() as c:
         c.execute('INSERT OR IGNORE INTO usage VALUES(?,0)',(month,))
         if not c.execute('UPDATE usage SET calls=calls+1 WHERE month=? AND calls<?',(month,LIMIT)).rowcount: raise RuntimeError('Monthly API request budget reached')
+def provider_settings(name):
+    defaults=PROVIDER_DEFAULTS[name]
+    with db() as c: row=c.execute('SELECT config FROM provider_settings WHERE provider=?',(name,)).fetchone()
+    return ProviderSettings(**(json.loads(row[0]) if row else {**defaults,'enabled':True})).model_dump()
+
+def provider_calls(name):
+    with db() as c: row=c.execute('SELECT calls FROM provider_usage WHERE provider=? AND month=?',(name,now()[:7])).fetchone()
+    return row[0] if row else 0
+
+def charge_provider(name):
+    limit=provider_settings(name)['limit']
+    month=now()[:7]
+    with db() as c:
+        c.execute('INSERT OR IGNORE INTO provider_usage VALUES(?,?,0)',(name,month))
+        if not c.execute('UPDATE provider_usage SET calls=calls+1 WHERE provider=? AND month=? AND calls<?',(name,month,limit)).rowcount:
+            raise RuntimeError('Monthly provider request budget reached')
+
+def provider_run(pid,name):
+    with db() as c: row=c.execute('SELECT * FROM provider_runs WHERE profile=? AND provider=?',(pid,name)).fetchone()
+    return dict(row) if row else {}
+
+def next_due(pid,name):
+    attempt=provider_run(pid,name).get('last_attempt')
+    return datetime.fromisoformat(attempt)+timedelta(minutes=provider_settings(name)['interval']) if attempt else None
+
+def provider_due(pid,name):
+    due=next_due(pid,name)
+    return due is None or due<=datetime.now(timezone.utc)
+
+def provider_state(name,pid=None):
+    settings=provider_settings(name); calls=provider_calls(name); configured=bool(provider_key(name))
+    runs=provider_run(pid,name) if pid is not None else {}
+    due=next_due(pid,name) if pid is not None else None
+    return {'id':name,'label':PROVIDER_DEFAULTS[name]['label'],**settings,'configured':configured,'calls':calls,'exhausted':calls>=settings['limit'],'last_attempt':runs.get('last_attempt'),'last_success':runs.get('last_success'),'next_scan':due.isoformat() if due else None,'error':runs.get('error',''),'matches':runs.get('matches',0)}
+
+def save_provider_run(pid,name,attempt,success,error,matches=0):
+    with db() as c:
+        c.execute("""INSERT INTO provider_runs(profile,provider,last_attempt,last_success,error,matches) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(profile,provider) DO UPDATE SET last_attempt=excluded.last_attempt,last_success=COALESCE(excluded.last_success,provider_runs.last_success),error=excluded.error,matches=CASE WHEN excluded.last_success IS NULL THEN provider_runs.matches ELSE excluded.matches END""",(pid,name,attempt,now() if success else None,error,matches))
+
 def profiles():
     with db() as c: return [{**Profile(**json.loads(r['config'])).model_dump(),**{k:r[k] for k in ('id','last_run','runs','error')}} for r in c.execute('SELECT * FROM profiles ORDER BY id')]
 def matches(p,v):
@@ -94,26 +157,39 @@ async def deliver():
                     response=await client.post(WEBHOOK,json={'embeds':[embed],'allowed_mentions':{'parse':[]}}); response.raise_for_status()
             except Exception: break # retain pending for retry, do not log secret URL
         with db() as c: c.execute('UPDATE events SET delivery=? WHERE id=?',(status,e['id']))
-async def scan(pid):
+async def scan(pid,only=None,scheduled=False):
     async with lock:
         p=next((x for x in profiles() if x['id']==pid),None)
         if not p: raise HTTPException(404,'Profile not found')
         try:
             items=[]; truncated=False; warnings=[]; successful=0
-            if MODE=='demo': items=demo(p,p['runs']+1); successful=1
-            elif MODE=='sandbox':
-                if not MC_DEMO_KEY: raise RuntimeError('Set MARKETCHECK_API_DEMO in .env')
-                items,truncated=await fetch_marketcheck(p,MC_DEMO_KEY,MAX_PAGES,charge,sandbox=True)
-                successful=1
+            if MODE=='demo':
+                if only: raise HTTPException(400,'Demo mode has no external providers')
+                items=demo(p,p['runs']+1); successful=1
             else:
-                for label,key,provider in [('Auto.dev',KEY,fetch_live),('MarketCheck',MC_KEY,fetch_marketcheck)]:
-                    if not key: continue
+                if only and only not in mode_providers(): raise HTTPException(404,'Provider unavailable in this mode')
+                for name in mode_providers():
+                    if only and name!=only: continue
+                    state=provider_state(name,pid)
+                    if not state['configured'] or not state['enabled'] or state['exhausted']:
+                        if only: warnings.append(state['label']+': not configured, paused or budget exhausted')
+                        continue
+                    if scheduled and not provider_due(pid,name): continue
+                    attempt=now()
                     try:
-                        found,cap=await provider(p,key,MAX_PAGES,charge)
+                        provider=fetch_live if name=='auto_dev' else fetch_marketcheck
+                        kwargs={'sandbox':True} if name=='marketcheck_sandbox' else {}
+                        pages=min(state['pages'],state['limit']-state['calls'])
+                        found,cap=await provider(p,provider_key(name),pages,lambda:charge_provider(name),**kwargs)
                         items.extend(found); truncated|=cap; successful+=1
+                        save_provider_run(pid,name,attempt,True,'Page cap reached' if cap else '',sum(matches(p,v) for v in found))
                     except Exception as exc:
-                        warnings.append(f'{label}: '+(str(exc) if isinstance(exc,RuntimeError) else type(exc).__name__))
-                if not successful: raise RuntimeError('; '.join(warnings) or 'Configure an inventory API key')
+                        message=str(exc) if isinstance(exc,RuntimeError) else f'HTTP {exc.response.status_code}' if isinstance(exc,httpx.HTTPStatusError) else type(exc).__name__
+                        warnings.append(state['label']+': '+message)
+                        save_provider_run(pid,name,attempt,False,message)
+                if not successful:
+                    if scheduled and not warnings: return {'matches':0,'events':0,'skipped':True}
+                    raise RuntimeError('; '.join(warnings) or 'No enabled, configured providers with remaining budget')
             unique={}
             for v in items:
                 if not matches(p,v): continue
@@ -129,6 +205,7 @@ async def scan(pid):
             count=record(p,items)
             with db() as c: c.execute('UPDATE profiles SET last_run=?,runs=runs+1,error=? WHERE id=?',(now(),'; '.join(warnings+(['Page cap reached; results may be incomplete'] if truncated else [])),pid))
             await deliver(); return {'matches':len(items),'events':count,'truncated':truncated}
+        except HTTPException: raise
         except Exception as e:
             msg=str(e) if isinstance(e,RuntimeError) else f'Provider error: {type(e).__name__}'
             with db() as c: c.execute('UPDATE profiles SET last_run=?,error=? WHERE id=?',(now(),msg,pid))
@@ -136,8 +213,9 @@ async def scan(pid):
 async def scheduler():
     while True:
         for p in profiles():
-            if p['enabled'] and (not p['last_run'] or (datetime.now(timezone.utc)-datetime.fromisoformat(p['last_run'])).total_seconds()>=p['interval']*60):
-                try: await scan(p['id'])
+            due=(not p['last_run'] or (datetime.now(timezone.utc)-datetime.fromisoformat(p['last_run'])).total_seconds()>=p['interval']*60) if MODE=='demo' else any(provider_state(n)['configured'] and provider_state(n)['enabled'] and not provider_state(n)['exhausted'] and provider_due(p['id'],n) for n in mode_providers())
+            if p['enabled'] and due:
+                try: await scan(p['id'],scheduled=True)
                 except HTTPException: pass
         async with lock: await deliver()
         await asyncio.sleep(15)
@@ -154,7 +232,18 @@ app=FastAPI(title='AutoWatch',lifespan=lifespan)
 def status():
     with db() as c:
         row=c.execute('SELECT calls FROM usage WHERE month=?',(now()[:7],)).fetchone()
-        return {'mode':MODE,'calls':row[0] if row else 0,'limit':LIMIT,'webhook':MODE=='live' and bool(WEBHOOK),'api_key':MODE=='live' and bool(KEY),'providers':{'Auto.dev':MODE=='live' and bool(KEY),'MarketCheck':MODE=='live' and bool(MC_KEY),'MarketCheck Sandbox':MODE=='sandbox' and bool(MC_DEMO_KEY)},'busy':lock.locked()}
+        return {'mode':MODE,'calls':sum(provider_calls(n) for n in mode_providers()),'limit':sum(provider_settings(n)['limit'] for n in mode_providers()),'webhook':MODE=='live' and bool(WEBHOOK),'api_key':MODE=='live' and bool(KEY),'providers':{'Auto.dev':MODE=='live' and bool(KEY),'MarketCheck':MODE=='live' and bool(MC_KEY),'MarketCheck Sandbox':MODE=='sandbox' and bool(MC_DEMO_KEY)},'busy':lock.locked()}
+@app.get('/api/providers')
+def get_providers(pid:int|None=None):
+    return [provider_state(n,pid) for n in mode_providers()]
+@app.put('/api/providers/{name}')
+async def set_provider(name:str,settings:ProviderSettings):
+    if name not in mode_providers(): raise HTTPException(404,'Provider unavailable in this mode')
+    async with lock:
+        with db() as c: c.execute('INSERT INTO provider_settings VALUES(?,?) ON CONFLICT(provider) DO UPDATE SET config=excluded.config',(name,settings.model_dump_json()))
+    return {'ok':True}
+@app.post('/api/scan/{pid}/{name}')
+async def run_provider(pid:int,name:str): return await scan(pid,only=name)
 @app.get('/api/profiles')
 def get_profiles(): return profiles()
 @app.post('/api/profiles')
@@ -170,7 +259,7 @@ async def update(pid:int,p:Profile):
 async def delete(pid:int):
     async with lock:
         with db() as c:
-            for table in ('listings','prices','events','dismissed'): c.execute(f'DELETE FROM {table} WHERE profile=?',(pid,))
+            for table in ('listings','prices','events','dismissed','provider_runs'): c.execute(f'DELETE FROM {table} WHERE profile=?',(pid,))
             c.execute('DELETE FROM profiles WHERE id=?',(pid,))
     return {'ok':True}
 @app.post('/api/scan/{pid}')
