@@ -1,7 +1,104 @@
+# ==========================================
+# Environment variables and secrets
+# ==========================================
 .env
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+secrets/
+credentials.json
+
+# ==========================================
+# Python virtual environments
+# ==========================================
 .venv/
+venv/
+env/
+ENV/
+
+# ==========================================
+# Python cache and compiled files
+# ==========================================
 __pycache__/
-*.sqlite3*
-frontend/node_modules/
-frontend/dist/
-.vs
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ==========================================
+# SQLite databases and backups
+# ==========================================
+*.sqlite
+*.sqlite-*
+*.sqlite.*
+*.sqlite3
+*.sqlite3-*
+*.sqlite3.*
+*.db
+*.db-*
+*.db.*
+*.sql.gz
+backups/
+backup/
+
+# ==========================================
+# Node.js and frontend dependencies
+# ==========================================
+node_modules/
+.npm/
+.pnpm-store/
+.yarn/cache/
+.yarn/unplugged/
+
+# ==========================================
+# Vue and Vite build files
+# ==========================================
+dist/
+dist-ssr/
+.vite/
+*.local
+.eslintcache
+coverage/
+
+# ==========================================
+# Logs and temporary files
+# ==========================================
+logs/
+*.log
+*.pid
+*.tmp
+*.temp
+*.bak
+*.backup
+*.swp
+*.swo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ==========================================
+# IDE and editor settings
+# ==========================================
+.vscode/
+.idea/
+.vs/
+*.sublime-workspace
+*.sublime-project
+
+# ==========================================
+# Operating system files
+# ==========================================
+.DS_Store
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
