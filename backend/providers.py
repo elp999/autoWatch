@@ -57,7 +57,10 @@ def normalize_marketcheck(row):
     url=safe_url(row.get('vdp_url')); label='MarketCheck'
     return dict(vin=vin,make=b.get('make',''),model=b.get('model',''),trim=b.get('trim',''),year=year,price=price,miles=miles,dealer=d.get('name',''),location=', '.join(str(x) for x in (d.get('city'),d.get('state')) if x),url=url,links={label:url} if url else {},source=label,transmission=b.get('transmission',''))
 
-async def fetch_marketcheck(p,key,max_pages,charge):
+async def fetch_marketcheck(p,key,max_pages,charge,*,sandbox=False):
+    expected='mc_test_' if sandbox else 'mc_live_'
+    if not key.startswith(expected): raise RuntimeError('MarketCheck key does not match the selected environment')
+    host='api.sandbox.marketcheck.com' if sandbox else 'api.marketcheck.com'
     results=[]; size=20; truncated=False
     query=dict(api_key=key,make=p['make'],model=p['model'],year_range=f"{p['min_year']}-{p['max_year']}",price_range=f"{max(1,p.get('min_price',0))}-{p['max_price']}",miles_range=f"0-{p['max_miles']}",zip=p['zip'],radius=p['radius'],car_type='used',rows=size)
     for field in ('trim','transmission'):
@@ -65,11 +68,16 @@ async def fetch_marketcheck(p,key,max_pages,charge):
     async with httpx.AsyncClient(timeout=25) as client:
         for page in range(max_pages):
             charge()
-            response=await client.get('https://api.marketcheck.com/v2/search/car/active',params={**query,'start':page*size})
+            response=await client.get(f'https://{host}/v2/search/car/active',params={**query,'start':page*size})
             response.raise_for_status()
             body=response.json(); rows=body['listings']
             if not isinstance(rows,list): raise ValueError('Unexpected MarketCheck response')
-            results.extend(v for row in rows if (v:=normalize_marketcheck(row)))
+            for row in rows:
+                v=normalize_marketcheck(row)
+                if v:
+                    if sandbox:
+                        v.update(source='MarketCheck Sandbox',url='',links={})
+                    results.append(v)
             more=(body.get('num_found') or 0)>(page+1)*size
             if not more: break
             truncated=page==max_pages-1
