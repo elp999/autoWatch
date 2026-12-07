@@ -46,3 +46,25 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(main.matches(p,v)); main.record(p,[v])
         with main.db() as c:c.execute("UPDATE listings SET last_seen='2020-01-01T00:00:00+00:00'")
         self.assertTrue(main.listings(p['id'])[0]['stale'])
+
+    def test_independent_provider_budgets(self):
+        from unittest.mock import patch
+        with patch.dict(main.PROVIDER_DEFAULTS,{'auto_dev':{'label':'Auto.dev','limit':1,'interval':120,'pages':2},'marketcheck':{'label':'MarketCheck','limit':2,'interval':360,'pages':2}}):
+            main.charge_provider('auto_dev')
+            with self.assertRaises(RuntimeError): main.charge_provider('auto_dev')
+            main.charge_provider('marketcheck')
+            self.assertEqual(main.provider_calls('auto_dev'),1)
+            self.assertEqual(main.provider_calls('marketcheck'),1)
+    def test_provider_schedule(self):
+        p=main.profiles()[0]
+        self.assertTrue(main.provider_due(p['id'],'auto_dev'))
+        main.save_provider_run(p['id'],'auto_dev',main.now(),True,'',3)
+        self.assertFalse(main.provider_due(p['id'],'auto_dev'))
+        self.assertTrue(main.provider_due(p['id'],'marketcheck'))
+    def test_provider_settings_persist(self):
+        import asyncio
+        from unittest.mock import patch
+        with patch.object(main,'MODE','live'):
+            asyncio.run(main.set_provider('auto_dev',main.ProviderSettings(enabled=False,limit=1000,interval=120,pages=2)))
+            self.assertFalse(main.provider_settings('auto_dev')['enabled'])
+            self.assertEqual(main.provider_settings('auto_dev')['interval'],120)
